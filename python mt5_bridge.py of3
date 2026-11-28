@@ -1,0 +1,87 @@
+import time
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import MetaTrader5 as mt5
+
+app = Flask(__name__)
+CORS(app)
+
+TF_MAP = {
+    "5m": mt5.TIMEFRAME_M5,
+    "15m": mt5.TIMEFRAME_M15,
+    "1H": mt5.TIMEFRAME_H1,
+    "4H": mt5.TIMEFRAME_H4,
+    "1D": mt5.TIMEFRAME_D1,
+}
+
+# ប្តូរឈ្មោះ Symbol ឱ្យត្រូវតាម Broker របស់អ្នក (ឧ. XAUUSD, XAUUSDm, GOLD)
+SYMBOL_ALIASES = {
+    "XAUUSD": ["XAUUSD", "XAUUSDm", "XAUUSD.a", "GOLD"],
+    "BTCUSD": ["BTCUSD", "BTCUSDm", "BTCUSDT"],
+    "EURUSD": ["EURUSD", "EURUSDm"],
+    "GBPUSD": ["GBPUSD", "GBPUSDm"],
+    "US30": ["US30", "US30m", "DJ30", "WS30"],
+}
+
+def resolve_mt5_symbol(requested_symbol: str):
+    candidates = SYMBOL_ALIASES.get(requested_symbol.upper(), [requested_symbol])
+    for sym in candidates:
+        info = mt5.symbol_info(sym)
+        if info is not None:
+            if not info.visible:
+                mt5.symbol_select(sym, True)
+            return sym
+    return None
+
+@app.route("/api/market", methods=["GET"])
+def get_market_data():
+    if not mt5.initialize():
+        return jsonify({"ok": False, "error": "MT5 terminal not connected"}), 503
+
+    req_symbol = request.args.get("symbol", "XAUUSD")
+    req_tf = request.args.get("tf", "5m")
+    mt5_tf = TF_MAP.get(req_tf, mt5.TIMEFRAME_M5)
+
+    real_sym = resolve_mt5_symbol(req_symbol)
+    if not real_sym:
+        return jsonify({"ok": False, "error": f"Symbol {req_symbol} not found in MT5"}), 404
+
+    tick = mt5.symbol_info_tick(real_sym)
+    rates = mt5.copy_rates_from_pos(real_sym, mt5_tf, 0, 180)
+    if rates is None or len(rates) == 0:
+        return jsonify({"ok": False, "error": "No OHLCV rates returned"}), 500
+
+    candles = []
+    for r in rates:
+        candles.append({
+            "time": int(r["time"]),
+            "open": float(r["open"]),
+            "high": float(r["high"]),
+            "low": float(r["low"]),
+            "close": float(r["close"]),
+            "tick_volume": int(r["tick_volume"]),
+        })
+
+    acc = mt5.account_info()
+    broker_name = acc.company if acc else "MetaTrader 5"
+
+    return jsonify({
+        "ok": True,
+        "symbol": real_sym,
+        "timeframe": req_tf,
+        "broker": broker_name,
+        "server_ts": int(time.time() * 1000),
+        "tick": {
+            "bid": float(tick.bid) if tick else candles[-1]["close"],
+            "ask": float(tick.ask) if tick else candles[-1]["close"],
+            "time": int(tick.time * 1000) if tick else int(time.time() * 1000),
+        },
+        "candles": candles,
+    })
+
+if __name__ == "__main__":
+    if mt5.initialize():
+        print("MT5 Connected Successfully! Running AURA Bridge on http://127.0.0.1:8765")
+    else:
+        print("Warning: Please open MetaTrader 5 terminal first.")
+    app.run(host="127.0.0.1", port=8765, debug=False)
