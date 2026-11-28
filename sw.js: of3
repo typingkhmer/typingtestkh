@@ -1,0 +1,8 @@
+const CACHE_NAME = 'aura-trend-ai-v2';
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(['./index.html', './manifest.json'])));
+});
+self.addEventListener('fetch', (e) => {
+  if (e.request.url.includes('127.0.0.1:8765') || e.request.url.includes('api.binance.com')) return;
+  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+});
