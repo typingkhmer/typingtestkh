@@ -1,0 +1,116 @@
+"""
+AURA TREND AI — MetaTrader 5 (MT5) Python Bridge (`mt5_bridge.py`)
+---------------------------------------------------------------------
+Runs on your Windows PC alongside MetaTrader 5 to stream real-time Bid/Ask,
+spread, and OHLCV candles across M5, M15, 1H, and 4H directly to AURA TREND AI
+at http://127.0.0.1:5055/mt5-feed.
+
+Requirements:
+    pip install MetaTrader5 flask flask-cors
+"""
+
+import time
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+
+try:
+    import MetaTrader5 as mt5
+    MT5_AVAILABLE = True
+except ImportError:
+    mt5 = None
+    MT5_AVAILABLE = False
+
+app = Flask(__name__)
+CORS(app)
+
+TF_MAP = {
+    "5m": mt5.TIMEFRAME_M5 if MT5_AVAILABLE else 5,
+    "15m": mt5.TIMEFRAME_M15 if MT5_AVAILABLE else 15,
+    "1H": mt5.TIMEFRAME_H1 if MT5_AVAILABLE else 60,
+    "4H": mt5.TIMEFRAME_H4 if MT5_AVAILABLE else 240,
+    "1D": mt5.TIMEFRAME_D1 if MT5_AVAILABLE else 1440,
+}
+
+SYMBOL_ALIASES = {
+    "XAUUSD": ["XAUUSD", "XAUUSD.pro", "XAUUSDm", "GOLD"],
+    "BTCUSD": ["BTCUSD", "BTCUSD.pro", "BTCUSDT"],
+    "EURUSD": ["EURUSD", "EURUSD.pro"],
+    "GBPUSD": ["GBPUSD", "GBPUSD.pro"],
+    "US30": ["US30", "US30.cash", "DJ30", "WS30"],
+}
+
+
+def resolve_mt5_symbol(requested_symbol: str):
+    if not MT5_AVAILABLE:
+        return requested_symbol
+    candidates = SYMBOL_ALIASES.get(requested_symbol.upper(), [requested_symbol])
+    for sym in candidates:
+        info = mt5.symbol_info(sym)
+        if info is not None:
+            if not info.visible:
+                mt5.symbol_select(sym, True)
+            return sym
+    return None
+
+
+def ensure_mt5_connected():
+    if not MT5_AVAILABLE:
+        return False, "MetaTrader5 package not installed. Run: pip install MetaTrader5"
+    if not mt5.initialize():
+        return False, f"MT5 initialize() failed: {mt5.last_error()}"
+    return True, "OK"
+
+
+@app.route("/mt5-feed", methods=["GET"])
+def get_mt5_feed():
+    req_symbol = request.args.get("symbol", "XAUUSD").upper()
+    req_tf = request.args.get("tf", "5m")
+
+    connected, msg = ensure_mt5_connected()
+    if not connected:
+        return jsonify({"ok": False, "error": msg}), 503
+
+    mt5_sym = resolve_mt5_symbol(req_symbol)
+    if not mt5_sym:
+        return jsonify({"ok": False, "error": f"Symbol {req_symbol} not found in MT5 Market Watch"}), 404
+
+    tick = mt5.symbol_info_tick(mt5_sym)
+    account_info = mt5.account_info()
+    tf_const = TF_MAP.get(req_tf, mt5.TIMEFRAME_M5)
+
+    rates = mt5.copy_rates_from_pos(mt5_sym, tf_const, 0, 180)
+    if rates is None or len(rates) == 0:
+        return jsonify({"ok": False, "error": f"No candle rates returned for {mt5_sym} ({req_tf})"}), 500
+
+    candles = []
+    for r in rates:
+        t_ms = int(r["time"]) * 1000
+        candles.append({
+            "time": t_ms,
+            "closeTime": t_ms + 60000,
+            "open": float(r["open"]),
+            "high": float(r["high"]),
+            "low": float(r["low"]),
+            "close": float(r["close"]),
+            "volume": float(r["tick_volume"]),
+        })
+
+    bid = float(tick.bid) if tick and tick.bid else float(candles[-1]["close"])
+    ask = float(tick.ask) if tick and tick.ask else bid
+
+    return jsonify({
+        "ok": True,
+        "symbol": req_symbol,
+        "mt5Symbol": mt5_sym,
+        "timeframe": req_tf,
+        "broker": account_info.server if account_info else "MT5 Terminal",
+        "bid": bid,
+        "ask": ask,
+        "serverTimeMs": int(time.time() * 1000),
+        "candles": candles,
+    })
+
+
+if __name__ == "__main__":
+    print("Starting AURA TREND AI — MT5 Bridge on http://127.0.0.1:5055/mt5-feed")
+    app.run(host="127.0.0.1", port=5055, debug=False)
